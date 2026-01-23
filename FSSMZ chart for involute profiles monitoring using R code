@@ -1,0 +1,698 @@
+# ============================================================================
+# COMPLETE MONITORING FRAMEWORK - STEP-BY-STEP EXECUTION
+# ============================================================================
+
+# Load required libraries
+library(MASS)
+library(splines)
+
+# ============================================================================
+# STEP 1: DATA PREPARATION
+# ============================================================================
+
+# Load or prepare your data
+# taper_raw_data should be a matrix with 265 columns (profiles) and rows (time points)
+
+# Check data dimensions
+cat("Data dimensions:", dim(taper_raw_data), "\n")
+
+# Create data lists for in-control and out-of-control profiles
+N_total <- ncol(taper_raw_data)  # Should be 265
+N_in_control <- 250
+N_out_of_control <- 15
+
+# Verify counts
+if (N_total != N_in_control + N_out_of_control) {
+  warning("Data count mismatch. Adjusting counts based on available data.")
+  N_in_control <- 250
+  N_out_of_control <- min(15, N_total - N_in_control)
+}
+
+# Create data structure
+data_list <- list()
+
+# Add in-control profiles (first 250)
+for (i in 1:N_in_control) {
+  data_list[[i]] <- list(
+    y = as.numeric(taper_raw_data[, i]),
+    id = i,
+    is_oc = FALSE
+  )
+}
+
+# Add out-of-control profiles (last 15)
+for (i in 1:N_out_of_control) {
+  idx <- N_in_control + i
+  data_list[[idx]] <- list(
+    y = as.numeric(taper_raw_data[, idx]),
+    id = idx,
+    is_oc = TRUE
+  )
+}
+
+cat(sprintf("Data prepared: %d total profiles (%d in-control, %d out-of-control)\n", 
+    length(data_list), N_in_control, N_out_of_control))
+
+# ============================================================================
+# STEP 2: CREATE B-SPLINE BASIS FUNCTIONS
+# ============================================================================
+
+# Function to create B-spline basis matrix
+create_bspline_basis <- function(t_seq, nknots = NULL, degree = 3, intercept = TRUE) {
+  t_max <- length(t_seq)
+  
+  # Handle constant basis case
+  if (!is.null(nknots) && nknots == 1) {
+    basismat <- matrix(1, nrow = t_max, ncol = 1)
+    return(list(
+      matrix = basismat,
+      nbasis = 1,
+      knots = NULL,
+      degree = 0,
+      t_seq = t_seq
+    ))
+  }
+  
+  # Determine number of knots
+  if (is.null(nknots)) {
+    nknots <- max(3, min(10, floor(t_max / 5)))
+  }
+  
+  if (nknots < 2) nknots <- 2
+  
+  # Create knots
+  knots <- seq(min(t_seq), max(t_seq), length.out = nknots)
+  interior_knots <- knots[-c(1, length(knots))]
+  
+  # Create B-spline basis
+  if (length(interior_knots) > 0) {
+    basis <- bs(t_seq, knots = interior_knots, degree = degree, intercept = intercept)
+  } else {
+    basis <- bs(t_seq, knots = knots, degree = degree, intercept = intercept)
+  }
+  
+  return(list(
+    matrix = basis,
+    nbasis = ncol(basis),
+    knots = knots,
+    degree = degree,
+    t_seq = t_seq
+  ))
+}
+
+# Create time sequence based on data length
+t_max <- nrow(taper_raw_data)
+t_seq <- 1:t_max
+
+# Create basis system (adjust nknots as needed)
+basis_system <- create_bspline_basis(
+  t_seq = t_seq,
+  nknots = 11,  # Adjust this parameter as needed
+  degree = 3,
+  intercept = TRUE
+)
+
+cat(sprintf("B-spline basis created: %d basis functions, time points: %d\n", 
+    basis_system$nbasis, t_max))
+
+# ============================================================================
+# STEP 3: KALMAN FILTER AND SMOOTHER FUNCTION
+# ============================================================================
+
+kalman_filter_smoother_general <- function(y, G_t, F_t, W, V, m0 = 0, C0 = 1.0) {
+  t_max <- length(y)
+  epsilon <- 1e-8
+  
+  # Initialize arrays
+  m <- numeric(t_max)
+  C <- numeric(t_max)
+  a <- numeric(t_max)
+  R <- numeric(t_max)
+  f <- numeric(t_max)
+  Q <- numeric(t_max)
+  K <- numeric(t_max)
+  
+  # Time 1
+  a[1] <- m0
+  R[1] <- C0 + epsilon
+  f[1] <- F_t[1] * a[1]
+  Q[1] <- F_t[1]^2 * R[1] + V + epsilon
+  K[1] <- R[1] * F_t[1] / Q[1]
+  m[1] <- a[1] + K[1] * (y[1] - f[1])
+  C[1] <- R[1] - K[1] * F_t[1] * R[1]
+  C[1] <- max(C[1], epsilon)
+  
+  # Time 2 to t_max
+  for (t in 2:t_max) {
+    a[t] <- G_t[t] * m[t-1]
+    R[t] <- G_t[t]^2 * C[t-1] + W + epsilon
+    
+    f[t] <- F_t[t] * a[t]
+    Q[t] <- F_t[t]^2 * R[t] + V + epsilon
+    
+    if (Q[t] < epsilon) {
+      K[t] <- 0
+    } else {
+      K[t] <- R[t] * F_t[t] / Q[t]
+    }
+    
+    m[t] <- a[t] + K[t] * (y[t] - f[t])
+    C[t] <- R[t] - K[t] * F_t[t] * R[t]
+    C[t] <- max(C[t], epsilon)
+  }
+  
+  # Backward smoothing
+  s <- numeric(t_max)
+  S <- numeric(t_max)
+  
+  s[t_max] <- m[t_max]
+  S[t_max] <- C[t_max]
+  
+  for (t in (t_max-1):1) {
+    J <- C[t] * G_t[t+1] / (R[t+1] + epsilon)
+    s[t] <- m[t] + J * (s[t+1] - a[t+1])
+    S[t] <- C[t] + J^2 * (S[t+1] - R[t+1])
+    S[t] <- max(S[t], epsilon)
+  }
+  
+  # Calculate covariance
+  Cov <- numeric(t_max)
+  Cov[1] <- NA
+  for (t in 2:t_max) {
+    J <- C[t-1] * G_t[t] / (R[t] + epsilon)
+    Cov[t] <- J * S[t]
+  }
+  
+  return(list(
+    s = s, S = S, m = m, C = C, a = a, R = R,
+    f = f, Cov = Cov, K = K
+  ))
+}
+
+# ============================================================================
+# STEP 4: EM ALGORITHM FOR MODEL ESTIMATION
+# ============================================================================
+
+estimate_tvssm_with_em <- function(data_list, basismat, max_iter = 50, tol = 1e-5,
+                                   regularization = TRUE) {
+  N <- length(data_list)
+  t_max <- length(data_list[[1]]$y)
+  nbasis <- basismat$nbasis
+  
+  # Initialize parameters
+  init_g <- if(nbasis == 1) 0.7 else runif(nbasis, 0.1, 0.5)
+  init_f <- if(nbasis == 1) 0.9 else runif(nbasis, 0.5, 1.0)
+  
+  all_y <- unlist(lapply(data_list, function(d) d$y))
+  init_V <- max(var(all_y) * 0.1, 0.01)
+  init_W <- max(var(all_y) * 0.01, 0.001)
+  
+  params <- list(
+    g = init_g,
+    f = init_f,
+    W = init_W,
+    V = init_V,
+    m0 = 0,
+    C0 = 1.0
+  )
+  
+  history <- list(
+    loglik = numeric(max_iter),
+    converged = FALSE,
+    iterations = 0
+  )
+  
+  # EM iterations
+  for (iter in 1:max_iter) {
+    G_t <- as.vector(basismat$matrix %*% params$g)
+    F_t <- as.vector(basismat$matrix %*% params$f)
+    
+    # E-step: Calculate sufficient statistics
+    A_g <- matrix(0, nbasis, nbasis)
+    b_g <- numeric(nbasis)
+    A_f <- matrix(0, nbasis, nbasis)
+    b_f <- numeric(nbasis)
+    SS_W <- 0
+    SS_V <- 0
+    count_W <- 0
+    count_V <- 0
+    total_loglik <- 0
+    
+    for (i in 1:N) {
+      y_i <- data_list[[i]]$y
+      ks <- kalman_filter_smoother_general(y_i, G_t, F_t, params$W, params$V)
+      
+      Ex <- ks$s
+      Ex2 <- ks$S + ks$s^2
+      
+      Extxtm1 <- numeric(t_max)
+      Extxtm1[1] <- NA
+      for (t in 2:t_max) {
+        Extxtm1[t] <- ks$Cov[t] + ks$s[t] * ks$s[t-1]
+      }
+      
+      # Update state equation statistics
+      for (t in 2:t_max) {
+        phi_t <- as.vector(basismat$matrix[t, ])
+        A_g <- A_g + Ex2[t-1] * outer(phi_t, phi_t)
+        b_g <- b_g + Extxtm1[t] * phi_t
+        
+        G_val <- sum(params$g * phi_t)
+        SS_W <- SS_W + (Ex2[t] - 2 * G_val * Extxtm1[t] + G_val^2 * Ex2[t-1])
+        count_W <- count_W + 1
+      }
+      
+      # Update observation equation statistics
+      for (t in 1:t_max) {
+        phi_t <- as.vector(basismat$matrix[t, ])
+        A_f <- A_f + Ex2[t] * outer(phi_t, phi_t)
+        b_f <- b_f + y_i[t] * Ex[t] * phi_t
+        
+        F_val <- sum(params$f * phi_t)
+        SS_V <- SS_V + (y_i[t]^2 - 2 * y_i[t] * F_val * Ex[t] + F_val^2 * Ex2[t])
+        count_V <- count_V + 1
+      }
+      
+      # Calculate log-likelihood
+      loglik_i <- -0.5 * t_max * log(2*pi) - 
+        0.5 * sum(log(F_t^2 * ks$R + params$V + 1e-8)) -
+        0.5 * sum((y_i - ks$f)^2 / (F_t^2 * ks$R + params$V + 1e-8))
+      total_loglik <- total_loglik + loglik_i
+    }
+    
+    history$loglik[iter] <- total_loglik
+    history$iterations <- iter
+    
+    # M-step: Update parameters
+    params_new <- params
+    lambda_reg <- ifelse(regularization, 1e-4, 1e-8)
+    
+    # Update g (state equation coefficients)
+    A_g_reg <- A_g + lambda_reg * diag(nbasis)
+    if (nbasis == 1) {
+      if (A_g_reg[1,1] > 1e-10) {
+        params_new$g <- b_g / A_g_reg[1,1]
+      }
+    } else {
+      if (det(A_g_reg) > 1e-10) {
+        tryCatch({
+          params_new$g <- ginv(A_g_reg) %*% b_g
+        }, error = function(e) {
+          grad_g <- b_g - A_g %*% params$g
+          params_new$g <- params$g + 0.1 * grad_g / (sqrt(sum(grad_g^2)) + 1e-8)
+        })
+      }
+    }
+    
+    # Update f (observation equation coefficients)
+    A_f_reg <- A_f + lambda_reg * diag(nbasis)
+    if (nbasis == 1) {
+      if (A_f_reg[1,1] > 1e-10) {
+        params_new$f <- b_f / A_f_reg[1,1]
+      }
+    } else {
+      if (det(A_f_reg) > 1e-10) {
+        tryCatch({
+          params_new$f <- ginv(A_f_reg) %*% b_f
+        }, error = function(e) {
+          grad_f <- b_f - A_f %*% params$f
+          params_new$f <- params$f + 0.1 * grad_f / (sqrt(sum(grad_f^2)) + 1e-8)
+        })
+      }
+    }
+    
+    # Update variances
+    if (count_W > 0) params_new$W <- max(SS_W / count_W, 1e-6)
+    if (count_V > 0) params_new$V <- max(SS_V / count_V, 1e-6)
+    
+    # Check convergence
+    if (iter > 1) {
+      diff_g <- if(nbasis == 1) abs(params_new$g - params$g) else sqrt(mean((params_new$g - params$g)^2))
+      diff_f <- if(nbasis == 1) abs(params_new$f - params$f) else sqrt(mean((params_new$f - params$f)^2))
+      diff_W <- abs(params_new$W - params$W) / (params$W + 1e-8)
+      diff_V <- abs(params_new$V - params$V) / (params$V + 1e-8)
+      loglik_change <- abs(history$loglik[iter] - history$loglik[iter-1]) / 
+        (abs(history$loglik[iter-1]) + 1e-8)
+      
+      max_diff <- max(diff_g, diff_f, diff_W, diff_V, na.rm = TRUE)
+      
+      if (max_diff < tol && loglik_change < tol) {
+        history$converged = TRUE
+        break
+      }
+    }
+    
+    params <- params_new
+  }
+  
+  # Truncate history arrays
+  history$loglik <- history$loglik[1:history$iterations]
+  
+  # Calculate estimated time-varying coefficients
+  G_t_est <- as.vector(basismat$matrix %*% params$g)
+  F_t_est <- as.vector(basismat$matrix %*% params$f)
+  
+  return(list(
+    params = params,
+    G_t_est = G_t_est,
+    F_t_est = F_t_est,
+    history = history,
+    basismat = basismat
+  ))
+}
+
+# ============================================================================
+# STEP 5: SPLIT DATA INTO TRAINING AND TESTING SETS
+# ============================================================================
+
+# Use first 200 in-control profiles for training
+train_indices <- 1:200
+test_in_control_indices <- 201:250
+test_out_of_control_indices <- 251:265
+
+# Create training data list
+training_data_list <- data_list[train_indices]
+
+# Create test data list (50 in-control + 15 out-of-control)
+test_data_list <- c(
+  data_list[test_in_control_indices],
+  data_list[test_out_of_control_indices]
+)
+
+cat(sprintf("\nData split:\n"))
+cat(sprintf("  Training: %d in-control profiles\n", length(training_data_list)))
+cat(sprintf("  Testing: %d profiles (%d in-control + %d out-of-control)\n", 
+    length(test_data_list), 
+    length(test_in_control_indices), 
+    length(test_out_of_control_indices)))
+
+# ============================================================================
+# STEP 6: ESTIMATE BASELINE MODEL FROM TRAINING DATA
+# ============================================================================
+
+cat("\nEstimating baseline model from training data...\n")
+
+# Run EM algorithm to estimate model parameters
+baseline_model <- estimate_tvssm_with_em(
+  data_list = training_data_list,
+  basismat = basis_system,
+  max_iter = 50,
+  tol = 1e-6,
+  regularization = TRUE
+)
+
+# Display model estimation results
+cat(sprintf("EM algorithm completed:\n"))
+cat(sprintf("  Converged: %s\n", baseline_model$history$converged))
+cat(sprintf("  Iterations: %d\n", baseline_model$history$iterations))
+cat(sprintf("  Final log-likelihood: %.2f\n", baseline_model$history$loglik[baseline_model$history$iterations]))
+cat(sprintf("  Observation noise variance (σ_v²): %.6f\n", baseline_model$params$V))
+cat(sprintf("  State noise variance (σ_w²): %.6f\n", baseline_model$params$W))
+cat(sprintf("  Number of f coefficients: %d\n", length(baseline_model$params$f)))
+cat(sprintf("  Number of g coefficients: %d\n", length(baseline_model$params$g)))
+
+# ============================================================================
+# STEP 7: MONITORING SYSTEM FUNCTIONS
+# ============================================================================
+
+# Function to initialize monitoring system
+initialize_monitoring_system <- function(baseline_model, lambda = 0.1) {
+  f_baseline <- baseline_model$params$f
+  sigma_v_sq <- baseline_model$params$V
+  sigma_w_sq <- baseline_model$params$W
+  basismat <- baseline_model$basismat$matrix
+  nbasis <- baseline_model$basismat$nbasis
+  t_max <- nrow(basismat)
+  F_baseline_t <- baseline_model$F_t_est
+  G_baseline_t <- baseline_model$G_t_est
+  
+  # Initialize recursive estimation matrices
+  AA_obs <- diag(nbasis) * 1e-6
+  Bb_obs <- f_baseline * 1e-6
+  
+  monitoring_system <- list(
+    f_baseline = f_baseline,
+    sigma_v_sq = sigma_v_sq,
+    sigma_w_sq = sigma_w_sq,
+    basismat = basismat,
+    F_baseline_t = F_baseline_t,
+    G_baseline_t = G_baseline_t,
+    AA_obs = AA_obs,
+    Bb_obs = Bb_obs,
+    lambda = lambda,
+    nbasis = nbasis,
+    t_max = t_max,
+    f_current = f_baseline,
+    T_stats = numeric(),
+    n_profiles_processed = 0
+  )
+  
+  return(monitoring_system)
+}
+
+# Function to process a single profile and update monitoring system
+process_single_profile <- function(monitoring_system, y_new) {
+  # Extract parameters
+  t_max <- monitoring_system$t_max
+  lambda <- monitoring_system$lambda
+  basismat <- monitoring_system$basismat
+  nbasis <- monitoring_system$nbasis
+  sigma_v_sq <- monitoring_system$sigma_v_sq
+  sigma_w_sq <- monitoring_system$sigma_w_sq
+  G_baseline_t <- monitoring_system$G_baseline_t
+  F_baseline_t <- monitoring_system$F_baseline_t
+  
+  # Run Kalman smoother
+  ks_result <- kalman_filter_smoother_general(
+    y = y_new,
+    G_t = G_baseline_t,
+    F_t = F_baseline_t,
+    W = sigma_w_sq,
+    V = sigma_v_sq
+  )
+  
+  s <- ks_result$s
+  S <- ks_result$S
+  
+  # Calculate sufficient statistics for current profile
+  A_obs_i <- matrix(0, nbasis, nbasis)
+  b_obs_i <- numeric(nbasis)
+  
+  for (t in 1:t_max) {
+    phi_t <- as.vector(basismat[t, ])
+    s_t_sq <- S[t] + s[t]^2
+    A_obs_i <- A_obs_i + (1/sigma_v_sq) * outer(phi_t, phi_t) * s_t_sq
+    b_obs_i <- b_obs_i + (1/sigma_v_sq) * y_new[t] * phi_t * s[t]
+  }
+  
+  # Apply forgetting factor to update recursive estimates
+  epsilon <- 1e-8
+  if (monitoring_system$n_profiles_processed == 0) {
+    A_obs_combined <- A_obs_i + epsilon * diag(nbasis)
+    b_obs_combined <- b_obs_i
+  } else {
+    A_obs_combined <- monitoring_system$AA_obs * lambda + A_obs_i * (1 - lambda)
+    b_obs_combined <- monitoring_system$Bb_obs * lambda + b_obs_i * (1 - lambda)
+  }
+  
+  # Update monitoring system matrices
+  monitoring_system$AA_obs <- A_obs_combined
+  monitoring_system$Bb_obs <- b_obs_combined
+  
+  # Estimate current f coefficients
+  tryCatch({
+    f_current <- solve(A_obs_combined + epsilon * diag(nbasis), b_obs_combined)
+  }, error = function(e) {
+    f_current <- ginv(A_obs_combined + epsilon * diag(nbasis)) %*% b_obs_combined
+  })
+  
+  monitoring_system$f_current <- f_current
+  
+  # Calculate monitoring statistic
+  f_baseline <- monitoring_system$f_baseline
+  delta_f <- f_current - f_baseline
+  
+  delta_F_sq_sum <- 0
+  for (t in 1:t_max) {
+    phi_t <- as.vector(basismat[t, ])
+    delta_F_t <- sum(phi_t * delta_f)
+    delta_F_sq_sum <- delta_F_sq_sum + delta_F_t^2
+  }
+  
+  T_stat <- (delta_F_sq_sum / t_max) / sigma_v_sq
+  
+  # Update monitoring history
+  monitoring_system$T_stats <- c(monitoring_system$T_stats, T_stat)
+  monitoring_system$n_profiles_processed <- monitoring_system$n_profiles_processed + 1
+  
+  return(list(
+    monitoring_system = monitoring_system,
+    T_stat = T_stat,
+    f_estimate = f_current
+  ))
+}
+
+# Function to monitor batch of profiles
+monitor_batch_profiles <- function(monitoring_system, test_data_list) {
+  n_test <- length(test_data_list)
+  T_stats <- numeric(n_test)
+  f_estimates <- list()
+  
+  for (i in 1:n_test) {
+    y_new <- test_data_list[[i]]$y
+    result <- process_single_profile(monitoring_system, y_new)
+    monitoring_system <- result$monitoring_system
+    T_stats[i] <- result$T_stat
+    f_estimates[[i]] <- result$f_estimate
+  }
+  
+  return(list(
+    T_stats = T_stats,
+    f_estimates = f_estimates,
+    monitoring_system = monitoring_system
+  ))
+}
+
+# ============================================================================
+# STEP 8: INITIALIZE MONITORING SYSTEM
+# ============================================================================
+
+# Set forgetting factor (adjust as needed)
+lambda <- 0.1
+
+cat(sprintf("\nInitializing monitoring system with λ = %.2f...\n", lambda))
+
+monitoring_system <- initialize_monitoring_system(
+  baseline_model = baseline_model,
+  lambda = lambda
+)
+
+cat("Monitoring system initialized.\n")
+
+# ============================================================================
+# STEP 9: CALCULATE MONITORING STATISTICS
+# ============================================================================
+
+cat("\nCalculating monitoring statistics for test profiles...\n")
+
+# Monitor all test profiles
+monitoring_results <- monitor_batch_profiles(monitoring_system, test_data_list)
+
+# Extract monitoring statistics
+T_stats <- monitoring_results$T_stats
+
+# Update monitoring system
+monitoring_system <- monitoring_results$monitoring_system
+
+cat("Monitoring statistics calculated.\n")
+
+# ============================================================================
+# STEP 10: DISPLAY RESULTS
+# ============================================================================
+
+cat("\n========================================\n")
+cat("MONITORING RESULTS SUMMARY\n")
+cat("========================================\n")
+
+# Separate statistics for in-control and out-of-control test profiles
+N_test_in_control <- length(test_in_control_indices)
+N_test_out_of_control <- length(test_out_of_control_indices)
+
+T_stats_in_control <- T_stats[1:N_test_in_control]
+T_stats_out_of_control <- T_stats[(N_test_in_control + 1):(N_test_in_control + N_test_out_of_control)]
+
+cat(sprintf("Test profiles monitored: %d\n", length(T_stats)))
+cat(sprintf("  In-control: %d\n", N_test_in_control))
+cat(sprintf("  Out-of-control: %d\n", N_test_out_of_control))
+cat("\n")
+
+cat("In-control test profiles statistics:\n")
+cat(sprintf("  Mean: %.4f\n", mean(T_stats_in_control)))
+cat(sprintf("  Std Dev: %.4f\n", sd(T_stats_in_control)))
+cat(sprintf("  Min: %.4f\n", min(T_stats_in_control)))
+cat(sprintf("  Max: %.4f\n", max(T_stats_in_control)))
+cat(sprintf("  Median: %.4f\n", median(T_stats_in_control)))
+cat("\n")
+
+cat("Out-of-control test profiles statistics:\n")
+cat(sprintf("  Mean: %.4f\n", mean(T_stats_out_of_control)))
+cat(sprintf("  Std Dev: %.4f\n", sd(T_stats_out_of_control)))
+cat(sprintf("  Min: %.4f\n", min(T_stats_out_of_control)))
+cat(sprintf("  Max: %.4f\n", max(T_stats_out_of_control)))
+cat(sprintf("  Median: %.4f\n", median(T_stats_out_of_control)))
+cat("\n")
+
+cat("Comparison:\n")
+cat(sprintf("  Ratio of means (OC/IC): %.2f\n", mean(T_stats_out_of_control)/mean(T_stats_in_control)))
+cat(sprintf("  Difference in means: %.4f\n", mean(T_stats_out_of_control) - mean(T_stats_in_control)))
+cat("\n")
+
+# Display individual monitoring statistics
+cat("Individual monitoring statistics:\n")
+cat("\nIn-control profiles (first 10):\n")
+for (i in 1:min(10, length(T_stats_in_control))) {
+  cat(sprintf("  Profile %d: T = %.4f\n", test_in_control_indices[i], T_stats_in_control[i]))
+}
+
+cat("\nOut-of-control profiles (first 10):\n")
+for (i in 1:min(10, length(T_stats_out_of_control))) {
+  cat(sprintf("  Profile %d: T = %.4f\n", test_out_of_control_indices[i], T_stats_out_of_control[i]))
+}
+
+# ============================================================================
+# STEP 11: SAVE RESULTS (OPTIONAL)
+# ============================================================================
+
+# Create results data frame
+results_df <- data.frame(
+  Profile_ID = c(test_in_control_indices, test_out_of_control_indices),
+  T_Statistic = T_stats,
+  Type = c(rep("In-Control", N_test_in_control), rep("Out-of-Control", N_test_out_of_control))
+)
+
+# Save to CSV
+write.csv(results_df, "monitoring_statistics_results.csv", row.names = FALSE)
+cat(sprintf("\nResults saved to: monitoring_statistics_results.csv\n"))
+
+# Save model parameters
+model_params <- list(
+  f_coefficients = baseline_model$params$f,
+  g_coefficients = baseline_model$params$g,
+  sigma_v_sq = baseline_model$params$V,
+  sigma_w_sq = baseline_model$params$W,
+  F_t_est = baseline_model$F_t_est,
+  G_t_est = baseline_model$G_t_est,
+  lambda = lambda
+)
+
+saveRDS(model_params, "model_parameters.rds")
+cat("Model parameters saved to: model_parameters.rds\n")
+
+# ============================================================================
+# STEP 12: RETURN KEY RESULTS
+# ============================================================================
+
+# Create final results object
+final_results <- list(
+  baseline_model = baseline_model,
+  monitoring_system = monitoring_system,
+  T_stats = T_stats,
+  T_stats_in_control = T_stats_in_control,
+  T_stats_out_of_control = T_stats_out_of_control,
+  test_indices = list(
+    in_control = test_in_control_indices,
+    out_of_control = test_out_of_control_indices
+  ),
+  parameters = list(
+    lambda = lambda,
+    n_basis = basis_system$nbasis,
+    t_max = t_max
+  )
+)
+
+cat("\n========================================\n")
+cat("ANALYSIS COMPLETE\n")
+cat("========================================\n")
+
+# Return final results
+final_results
