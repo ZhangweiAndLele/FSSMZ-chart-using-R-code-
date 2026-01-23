@@ -1,13 +1,1 @@
-For FSSMZ chart simulation example using R code：
-This example includes nine core functions, organized into four modules by functionality:
-Data Generation Module: comprising generate_tvssm_data() and create_bspline_basis(). Here, generate_tvssm_data() is used to generate in-control functional state-space models, while generate_oc_test_data() produces test data incorporating various shift patterns.
-Basis Function Module: containing create_bspline_basis(), which creates the B-spline basis function matrix for parameterizing time-varying coefficient functions.
-Model Estimation Module: includes estimate_tvssm_with_em() for estimating B-spline coefficients and noise variances using the EM algorithm, along with the internal function kalman_filter_smoother_general() for performing Kalman filtering and smoothing.
-Monitoring System Module: initialize_monitoring_system() initializes the monitoring system and configures EWMA parameters; process_single_profile() processes individual new samples and updates monitoring statistics; monitor_batch_profiles() handles batches of test samples; and run_monitoring_experiment() serves as the main function integrating all steps.
-Running this demonstration involves four key steps:
-Step 1: Generate the profile model using generate_tvssm_data() to produce in-control phase data, specifying the sample size, time length, and complexity.
-Step 2: Estimate model parameters by first creating B-spline bases via create_bspline_basis(), then fitting the baseline model with estimate_tvssm_with_em(). The EM algorithm iteratively updates B-spline coefficients and variance functions until convergence.
-Step 3: Compute control chart statistics by calling initialize_monitoring_system() to set up the monitoring system, including the EWMA smoothing factor λ. For each new test sample, process_single_profile() is employed to recursively update B-spline coefficients and calculate monitoring statistics.
-Step 4: Obtain performance metrics. Through multiple Monte Carlo simulations, the average run length (ARL) is derived: out-of-control test data are repeatedly generated, with a shift introduced from the first sample in each run. The sample index at which the monitoring statistic first exceeds the control limit is recorded, and the average across all simulations yields ARL₁ (the average delay in detection after a shift). Similarly, ARL₀ (the average interval between false alarms) is computed using in-control data. Other performance measures, such as the false alarm rate, can be directly calculated from the alarm outcomes according to their definitions.
-Step 1 and Step 2 are the parameters estimation procedures.
-For FSSMZ chart for involute profiles monitoring using R code：
+
